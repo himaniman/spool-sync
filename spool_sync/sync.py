@@ -70,17 +70,19 @@ class Syncer:
     # -- Bambu zeroes the loaded non-RFID spool a few minutes before a print -------------------------
 
     def _guard(self, s):
-        """Undo a 0 g + depleted that appeared on a loaded spool since the last pass (not written by us).
+        """Undo a 0 g + depleted that appeared since the last pass (not written by us) on a spool that is in
+        the printer now or was at the last pass.
 
-        Studio / Handy copy the printer's external slot `remain: 0` (it never knows the rest of a
-        non-RFID spool) into Filament Manager, seen minutes before each cloud print. A spool that really
-        ran out was below LOW_GRAMS by our count already, or gets taken out of the printer in Handy.
+        Bambu copies the printer's external slot `remain: 0` (it never knows the rest of a non-RFID spool)
+        into Filament Manager: when the filament is unloaded at the printer (the spool still marked as
+        loaded gets 0, and is often unmarked a minute later, before our next pass), when a spool is marked
+        as loaded, and minutes before a cloud print. A spool that really ran out was below LOW_GRAMS by our
+        count already.
         """
         prev = self.store.snap(s["id"])
-        if not prev or not s.get("inPrinter") or prev["net"] < self.low:
+        if not prev or not (s.get("inPrinter") or prev["in_printer"]) or prev["net"] < self.low:
             return
-        if (s.get("netWeight") or 0) != 0 or not s.get("depleted") \
-                or int(s.get("updatedAt") or 0) == prev["updated_at"]:
+        if (s.get("netWeight") or 0) != 0 or not s.get("depleted")                 or int(s.get("updatedAt") or 0) == prev["updated_at"]:
             return
         log.warning("spool %s zeroed by Bambu, restoring %s g", s["id"], prev["net"])
         if self.dry:
@@ -90,15 +92,30 @@ class Syncer:
         self.store.save_snap(s, "restore")
         if self.store.alert_due(f"restored:{s['id']}", self.remind):  # Bambu may do it again and again
             self.tg.send(f"🛟 Bambu обнулил {spool_label(s)} — вернул {prev['net']} г.\n"
-                         f"Если она правда закончилась — убери её из принтера в Handy.")
+                         f"Если она правда закончилась — сними её с принтера в Handy и поставь 0.")
             self.store.alert_sent(f"restored:{s['id']}")
 
     # -- spool choice ----------------------------------------------------------------------------------
 
-    def _pick(self, t, spools):
+    def _loaded(self, t, spools, at=None):
+        """Spools marked as loaded in the task's printer: as of time `at` (the end of a finished print, so a
+        spool swapped right after it is not charged), or now when the history has none for that time."""
+        now = [s for s in spools if s.get("inPrinter") and s.get("devId") == t.get("deviceId")]
+        if not at:
+            return now
+        ids = self.store.loaded_at(t.get("deviceId"), at.isoformat(timespec="seconds"))
+        then = [s for s in spools if s["id"] in (ids or [])]
+        if not then:
+            return now
+        if {s["id"] for s in then} != {s["id"] for s in now}:
+            log.info("task %s: charging the spool loaded at its end %s, not the one loaded now %s",
+                     t["id"], [s["id"] for s in then], [s["id"] for s in now])
+        return then
+
+    def _pick(self, t, spools, at=None):
         """Return (spool, None) or (None, (kind, message))."""
         title, w = t.get("title"), float(t.get("weight") or 0)
-        loaded = [s for s in spools if s.get("inPrinter") and s.get("devId") == t.get("deviceId")]
+        loaded = self._loaded(t, spools, at)
         if len(loaded) > 1:
             external = [s for s in loaded if str(s.get("slotId")) == "255"]
             loaded = external if len(external) == 1 else loaded
@@ -151,7 +168,7 @@ class Syncer:
             if not self.dry:
                 self.store.add_handled(t["id"], status, title, None, 0, None, None, "no weight")
             return
-        s, problem = self._pick(t, spools)
+        s, problem = self._pick(t, spools, ts(t.get("endTime")))
         if problem:
             return self._problem(t, problem)
 

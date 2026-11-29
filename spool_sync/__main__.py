@@ -7,7 +7,10 @@
   spools                Filament Manager spools and which one is in the printer
   setw <id> <grams>     set a spool's remaining grams
   log [N]               last N journal entries (what was deducted)
-  history [id [N]]      every change of the spools seen by the service (what was set, when)
+  history [id [N]]      every change of the spools seen by the service, with the printer's MQTT events
+                        (external slot, print state) in between; with an id, that spool only
+  trace [MIN [SEC]]     experiment, writes nothing: poll the spools every SEC seconds (5) for MIN minutes
+                        (15) and print every field that changes, next to what the printer reports by MQTT
   test-message          send a test message to Telegram
 
 Config is environment variables (a local .env is read too), see .env.example.
@@ -25,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from . import bambu as bb
 from .notify import Telegram
-from .store import Store
+from .store import Store, diff
 from .sync import Syncer, spool_label
 from .watch import Watcher
 
@@ -113,11 +116,50 @@ def cmd_log(n):
         print(f"{at}  task {tid} st={status} {title!r}  spool {sid}: {before} -> {after} (-{grams} g) {note or ''}")
 
 
+def local(iso):
+    return datetime.fromisoformat(iso).astimezone(TZ).strftime("%m-%d %H:%M:%S")
+
+
 def cmd_history(spool_id, n):
-    for seen, sid, net, inp, dep, upd, src in Store(DATA / "spool-sync.db").history(spool_id, n):
+    store = Store(DATA / "spool-sync.db")
+    lines = []
+    for seen, sid, net, inp, dep, upd, src, changes in store.history(spool_id, n):
         changed = datetime.fromtimestamp(upd, TZ).strftime("%m-%d %H:%M:%S") if upd else "?"
-        print(f"seen {seen}  spool {sid}: {net:>5} g  {'in printer' if inp else '':<10} "
-              f"{'depleted' if dep else '':<8}  changed in cloud {changed}  ({src})")
+        lines.append((seen, f"{local(seen)}  spool {sid}: {net:>5} g  {'in printer' if inp else '':<10} "
+                            f"{'depleted' if dep else '':<8}  updatedAt {changed}  ({src})"
+                            + (f"\n{'':17}{changes}" if changes else "")))
+    if not spool_id:
+        for at, serial, kind, detail in store.events(n):
+            lines.append((at, f"{local(at)}  printer {serial[-4:]} {kind}: {detail}"))
+    for _, line in sorted(lines, reverse=True)[:n]:
+        print(line)
+
+
+def cmd_trace(minutes, every):
+    """Watch a spool change live: Filament Manager polled every few seconds + the printer's MQTT reports."""
+    def say(text):
+        print(f"{datetime.now(TZ):%H:%M:%S}  {text}", flush=True)
+
+    logging.getLogger("spool-sync").setLevel(logging.WARNING)  # say() prints the events already
+    c = client()
+    Watcher(TOKEN_FILE, telegram(dry=True), PRINTER, on_event=lambda serial, kind, detail: say(
+        f"printer {kind}: {detail}")).start()
+    say(f"tracing for {minutes:g} min, spools every {every:g} s; nothing is written. Ctrl+C to stop.")
+    prev, end = {}, time.time() + minutes * 60
+    while time.time() < end:
+        try:
+            spools = c.spools()
+        except bb.ApiError as e:
+            say(f"GET spools failed: {e}")
+            spools = []
+        for s in spools:
+            old = prev.get(s["id"])
+            if old is None and s.get("inPrinter"):
+                say(f"spool {s['id']} {spool_label(s)}: {s.get('netWeight')} g, loaded")
+            elif old is not None and old != s:
+                say(f"spool {s['id']} {spool_label(s)}: {diff(old, s)}")
+            prev[s["id"]] = s
+        time.sleep(every)
 
 
 def check_token(store, tg):
@@ -134,7 +176,7 @@ def cmd_run():
     logging.info("spool-sync started: every %ss, low %s g, printer %s", INTERVAL, LOW, PRINTER or "any")
     store, tg = Store(DATA / "spool-sync.db"), telegram()
     if os.environ.get("WATCH_LOCAL_PRINTS", "1") != "0":
-        Watcher(TOKEN_FILE, tg, PRINTER).start()
+        Watcher(TOKEN_FILE, tg, PRINTER, db_path=DATA / "spool-sync.db").start()
     failing_since = None
     while True:
         try:
@@ -183,6 +225,11 @@ def main():
         cmd_log(int(a[1]) if len(a) > 1 else 20)
     elif cmd == "history":
         cmd_history(a[1] if len(a) > 1 else None, int(a[2]) if len(a) > 2 else 30)
+    elif cmd == "trace":
+        try:
+            cmd_trace(float(a[1]) if len(a) > 1 else 15, float(a[2]) if len(a) > 2 else 5)
+        except KeyboardInterrupt:
+            pass
     elif cmd == "test-message":
         print("sent" if telegram().send("🧵 spool-sync: тестовое сообщение, связь есть.") else "FAILED")
     else:

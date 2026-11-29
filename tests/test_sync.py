@@ -1,7 +1,9 @@
 """Sync logic against a fake cloud: python -m unittest discover -s tests"""
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from spool_sync.store import Store
 from spool_sync.sync import Syncer
@@ -132,6 +134,21 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.cloud.puts, [(10, 600), (10, 600)])
         self.assertEqual(len(self.tg.sent), 1)  # restored again, told once per REMIND_HOURS
 
+    def test_spool_zeroed_then_unloaded_before_the_pass_is_restored(self):
+        # unloading at the printer zeroes the spool still marked as loaded; it is unmarked a minute later
+        spools = [spool(10, 142, True), spool(11, 688)]
+        s = self.make([], spools)
+        s.once()
+        spools[0].update(netWeight=0, depleted=True, updatedAt=111, inPrinter=False, devId="", slotId="")
+        spools[1].update(netWeight=0, depleted=True, updatedAt=112, inPrinter=True, devId=DEV, slotId="255")
+        s.once()
+        self.assertEqual(sorted(self.cloud.puts), [(10, 142), (11, 688)])
+        self.assertFalse(spools[0]["inPrinter"])
+        s.once()  # unloaded now: a later zero of spool 10 is the user's
+        spools[0].update(netWeight=0, depleted=True, updatedAt=333)
+        s.once()
+        self.assertEqual(len(self.cloud.puts), 2)
+
     def test_zeroed_spool_then_warning_uses_restored_weight(self):
         spools = [spool(10, 600, True)]
         s = self.make([], spools)
@@ -167,6 +184,61 @@ class SyncTest(unittest.TestCase):
         spools[0]["netWeight"] = 550
         s.once()
         self.assertEqual([r[2] for r in self.store.history(10)], [550, 600])
+
+    def test_print_charges_the_spool_loaded_at_its_end(self):
+        # grey printed, the user swapped to white within the 5 minutes before the pass saw the finish
+        spools = [spool(10, 794, True), spool(11, 430)]
+        s = self.make([], spools)
+        with mock.patch("spool_sync.store.now_iso", return_value="2030-01-01T10:58:00+00:00"):
+            s.once()
+        spools[0].update(inPrinter=False, devId="", slotId="")
+        spools[1].update(inPrinter=True, devId=DEV, slotId="255")
+        self.cloud._tasks.append(task(1, 2, weight=50.2))  # ended 11:00
+        with mock.patch("spool_sync.store.now_iso", return_value="2030-01-01T11:03:00+00:00"):
+            s.once()
+        self.assertEqual(self.cloud.puts, [(10, 744)])
+
+    def test_print_falls_back_to_the_spool_loaded_now(self):
+        # no spool was marked during the print, the user marked one afterwards
+        spools = [spool(10, 500)]
+        s = self.make([], spools)
+        with mock.patch("spool_sync.store.now_iso", return_value="2030-01-01T10:58:00+00:00"):
+            s.once()
+        spools[0].update(inPrinter=True, devId=DEV, slotId="255")
+        self.cloud._tasks.append(task(1, 2, weight=50))
+        with mock.patch("spool_sync.store.now_iso", return_value="2030-01-01T11:03:00+00:00"):
+            s.once()
+        self.assertEqual(self.cloud.puts, [(10, 450)])
+
+    def test_history_keeps_every_field_change(self):
+        spools = [spool(10, 600)]
+        s = self.make([], spools)
+        s.once()
+        spools[0].update(inPrinter=True, devId=DEV, slotId="255")  # Bambu does not bump updatedAt for this
+        s.once()
+        changes = self.store.history(10)[0][7]
+        self.assertIn("inPrinter False→True", changes)
+        self.assertIn("slotId ''→'255'", changes)
+
+    def test_old_database_is_migrated(self):
+        path = Path(tempfile.mkdtemp()) / "old.db"
+        db = sqlite3.connect(path)
+        db.executescript("""
+            create table spool_snap (spool_id integer primary key, net integer, in_printer integer,
+                                     depleted integer, updated_at integer);
+            create table spool_hist (seen_at text not null, spool_id integer, net integer, in_printer integer,
+                                     depleted integer, updated_at integer, source text);
+            insert into spool_snap values (10, 600, 1, 0, 5);
+            insert into spool_hist values ('2029-01-01T00:00:00+00:00', 10, 600, 1, 0, 5, 'cloud');
+        """)
+        db.commit()
+        db.close()
+        store = Store(path)
+        self.assertEqual(store.loaded_at(DEV, "2030-01-01T00:00:00+00:00"), [10])  # old rows: any printer
+        store.save_snap({**spool(10, 600, True), "updatedAt": 5})  # same 4 fields: no new history row
+        self.assertEqual(len(store.history(10)), 1)
+        store.save_snap({**spool(10, 600, True), "updatedAt": 5, "note": "x"})
+        self.assertEqual(store.history(10)[0][7], "note None→'x'")
 
     def test_dry_run_writes_nothing(self):
         s = self.make([task(1, 2)], [spool(10, 685, True)])

@@ -39,6 +39,26 @@ class WatchTest(unittest.TestCase):
         x = w()
         self.assertIsNone(x.on_report(SERIAL, {"gcode_state": "FINISH", "print_type": "local", "task_id": "0"}))
 
+    def test_external_slot_and_print_state_changes_are_journaled(self):
+        seen = []
+        x = Watcher(Path("nonexistent"), tg=None, on_event=lambda *e: seen.append(e))
+        tray = {"id": "254", "tray_type": "PLA", "remain": 0, "tray_weight": "0"}
+        x.on_report(SERIAL, {"gcode_state": "IDLE", "vt_tray": tray})
+        x.on_report(SERIAL, {"vt_tray": dict(tray)})  # unchanged: nothing
+        x.on_report(SERIAL, {"vt_tray": {**tray, "tray_type": "ASA"}, "gcode_state": "PREPARE",
+                             "print_type": "cloud", "task_id": "7", "subtask_name": "pot"})
+        self.assertEqual([k for _, k, _ in seen], ["vt_tray", "gcode_state", "vt_tray", "gcode_state"])
+        self.assertEqual(seen[2][2], "tray_type 'PLA'→'ASA'")
+        self.assertEqual(seen[3][2], "IDLE→PREPARE cloud task 7 pot")
+
+    def test_a_failing_journal_does_not_break_the_reminder(self):
+        def boom(*_):
+            raise RuntimeError("db")
+        x = Watcher(Path("nonexistent"), tg=None, on_event=boom)
+        x.on_report(SERIAL, {"gcode_state": "RUNNING", "print_type": "local", "task_id": "0",
+                             "subtask_name": "a.gcode.3mf", "vt_tray": {"remain": 0}})
+        self.assertIn("«a» с флешки закончилась", x.on_report(SERIAL, {"gcode_state": "FINISH"}, lambda: []))
+
 
 if __name__ == "__main__":
     unittest.main()

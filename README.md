@@ -13,8 +13,10 @@ Every 5 minutes, through the Bambu cloud only (the printer can be anywhere):
    is still running).
 2. `GET /v1/design-user-service/my/filament/v2` — Filament Manager spools. The loaded one is
    `inPrinter: true` with the printer's serial in `devId` (`slotId: "255"` = external spool).
-3. A finished print deducts its full `weight`; an aborted one deducts `weight × real duration / estimated
-   duration` (rough: heating counts as printing). A running print only triggers a warning when the spool
+3. A finished print is charged to the spool that was marked as loaded at its end (as of the last pass
+   before `endTime`, so a spool swapped right after the print is not charged; the spool marked now when
+   the history has none). It deducts its full `weight`; an aborted one deducts
+   `weight × real duration / estimated duration` (rough: heating counts as printing). A running print only triggers a warning when the spool
    has less than it needs.
 4. `PUT /v1/design-user-service/my/filament/v2` with the whole spool object stores the new `netWeight`,
    then the spool is read back: the reply only echoes the body, and a spool flagged `depleted` silently
@@ -30,15 +32,28 @@ with `print_type: local` / `task_id: 0` ends, only reminds to fix the spool by h
 `print_type: cloud` with `task_id` = the `my/tasks` id and are left to the sync pass. LAN-only mode is
 not covered at all.
 
-The service also keeps every change of every spool it sees (`history`), with the cloud's own
-`updatedAt`, and marks its own writes `deduct` / `restore` — to tell later who changed a spool.
+The service also keeps every change of every spool it sees (`history`): the whole spool object and the
+fields that changed (`inPrinter` / `devId` / `slotId` change without bumping `updatedAt`), and marks its own
+writes `deduct` / `restore` — to tell later who changed a spool. The MQTT thread journals the printer's own
+side next to it: every change of the external slot `vt_tray` and of `gcode_state`.
 
-**Bambu zeroes the loaded spool.** A few minutes before a cloud print, Studio / Handy copy the printer's
-external slot (`vt_tray.remain: 0`, `tray_weight: "0"` — it never knows the rest of a non-RFID spool) into
-Filament Manager: the spool becomes 0 g and `depleted`. When a loaded spool turns 0 g + depleted and the
-service last saw it with at least `LOW_GRAMS`, it writes the last known weight back (every time; the
-message at most every `REMIND_HOURS`). A spool that really ran out is below `LOW_GRAMS` by then, or is taken
-out of the printer in Handy — unloaded spools are never touched.
+**Bambu zeroes the spool.** The printer never knows the rest of a non-RFID spool: its external slot is always
+`vt_tray.remain: 0`, `tray_weight: "0"`, and Bambu copies that into Filament Manager — the spool becomes 0 g and
+`depleted`. Seen in the history: when the filament is unloaded at the printer (the spool still marked as
+loaded is zeroed, and usually unmarked a minute later, before the next pass), when a spool is marked as
+loaded, and a few minutes before a cloud print. When a spool that is in the printer now, or was at the last
+pass, turns 0 g + depleted and the service last saw it with at least `LOW_GRAMS`, it writes the last known
+weight back (every time; the message at most every `REMIND_HOURS`). A spool that really ran out is below
+`LOW_GRAMS` by then; otherwise unload it in Handy first, then set 0.
+
+Whether Handy, Studio or the cloud itself writes the zero is not visible from here: the cloud MQTT refuses
+a subscription to `device/{serial}/request`, so only the printer's reports and the spools can be watched.
+`trace` does that live (spools every 5 s, writes nothing) — run it while swapping a spool:
+
+```powershell
+docker compose run --rm spool-sync trace 15 5    # minutes, seconds between polls
+docker compose run --rm spool-sync history       # spool changes and printer events, newest first
+```
 
 ### Messages
 
@@ -48,7 +63,7 @@ out of the printer in Handy — unloaded spools are never touched.
 | print aborted | ⏹ «title» остановлена примерно на 40 % — списал ≈14 г (оценка по времени) |
 | below `LOW_GRAMS` | extra line 🔻 Осталось меньше 100 г. (once per spool until it is refilled) |
 | running, not enough | ⚠️ «title» требует 60 г, а на … осталось 48 г. Может не хватить. |
-| Bambu zeroed the loaded spool | 🛟 Bambu обнулил PLA Lite серая — вернул 840 г. |
+| Bambu zeroed a (just) loaded spool | 🛟 Bambu обнулил PLA Lite серая — вернул 840 г. |
 | no / several spools marked in the printer, type mismatch | ❓ … — nothing deducted; retried every pass, reminded every `REMIND_HOURS` |
 | SD card print ended | 🗂 «name» с флешки закончилась — вес не знаю, ничего не списал. Поправь остаток … в Handy. |
 | login expires in `TOKEN_WARN_DAYS` | 🔑 Вход в Bambu истекает через N дн. |

@@ -14,6 +14,7 @@ import uuid
 import paho.mqtt.client as mqtt
 
 from . import bambu as bb
+from .store import Store, diff
 from .sync import spool_label
 
 log = logging.getLogger("spool-sync")
@@ -34,9 +35,18 @@ def job_name(st):
 
 
 class Watcher:
-    def __init__(self, token_file, tg, printer=None):
-        self.token_file, self.tg, self.printer = token_file, tg, printer
+    def __init__(self, token_file, tg, printer=None, db_path=None, on_event=None):
+        self.token_file, self.tg, self.printer, self.db_path = token_file, tg, printer, db_path
+        self.on_event = on_event  # (serial, kind, detail): the printer's own side of the spool journal
         self.state = {}  # serial -> merged push_status
+
+    def _event(self, serial, kind, detail):
+        log.info("mqtt %s %s: %s", serial[-4:], kind, detail)
+        if self.on_event:
+            try:
+                self.on_event(serial, kind, detail)
+            except Exception as e:  # the journal must not break the SD card reminder
+                log.warning("mqtt event journal: %s: %s", type(e).__name__, e)
 
     # -- message handling (pure, testable) ------------------------------------------------------------
 
@@ -44,8 +54,14 @@ class Watcher:
         """Merge one push_status; return the reminder text when a local print just ended, else None."""
         st = self.state.setdefault(serial, {})
         before = st.get("gcode_state")
+        if isinstance(p.get("vt_tray"), dict) and p["vt_tray"] != st.get("vt_tray"):
+            # the external slot: Bambu copies its remain 0 into the loaded Filament Manager spool
+            self._event(serial, "vt_tray", diff(st.get("vt_tray") or {}, p["vt_tray"]))
         st.update(p)
         after = st.get("gcode_state")
+        if after != before:
+            self._event(serial, "gcode_state", f"{before}→{after} {st.get('print_type') or ''} "
+                                               f"task {st.get('task_id')} {st.get('subtask_name') or ''}".strip())
         if before not in ACTIVE or after not in ("FINISH", "FAILED") or not is_local(st):
             return None
         loaded = [s for s in (spools() if spools else []) if s.get("inPrinter") and s.get("devId") == serial]
@@ -62,6 +78,8 @@ class Watcher:
         threading.Thread(target=self._forever, name="mqtt", daemon=True).start()
 
     def _forever(self):
+        if self.db_path and not self.on_event:  # its own connection, used from paho's callback thread
+            self.on_event = Store(self.db_path, any_thread=True).add_event
         while True:
             try:
                 self._session()
